@@ -1,0 +1,7 @@
+sequence=14
+entry_count=2
+compaction_count=7
+snapshot_count=10
+last_merkle_root=0768514f91956d36051c3a9db5becbb7aa2f6be67d987907e72a83dafb0e9a70
+active_value_log_segment=1
+archived_value_log_segments=

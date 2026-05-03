@@ -1,0 +1,11 @@
+manifest_format=qmdb-manifest
+manifest_version=1
+sequence=8
+entry_count=491
+compaction_count=0
+snapshot_count=1
+last_merkle_root=a2e0bb77d9dd82544289e5ee4a9d38f3c6036ec39167fd3bbcbdb1697e88efee
+active_value_log_segment=1
+archived_value_log_segments=
+active_wal_segment=1
+archived_wal_segments=

@@ -1,0 +1,5 @@
+cf=Account
+entries=2
+total_key_bytes=8
+total_value_bytes=22
+data_file=cf_acct_.cf

@@ -1,0 +1,19 @@
+/target/
+
+# Runtime database directories
+/data/
+/data-checkpoint/
+/data-snapshot/
+/examples-data/
+
+# Editor / OS noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Temporary artifacts from atomic swaps or local experiments
+*.tmp
+*.bak
+*.staging
+*.orig

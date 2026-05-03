@@ -1,0 +1,9 @@
+sequence=5
+entry_count=13
+compaction_count=0
+snapshot_count=1
+last_merkle_root=9eb824e2d47f66a1451bd2c95375cffa606a082bdeae3963a5c38f561f5f68f4
+active_value_log_segment=1
+archived_value_log_segments=
+active_wal_segment=1
+archived_wal_segments=
