@@ -97,6 +97,14 @@ impl NodeBackend {
         &self,
         config: &MaintenanceConfig,
     ) -> Result<MaintenanceReport> {
+        self.run_maintenance_cycle_with_height(config, None)
+    }
+
+    pub fn run_maintenance_cycle_with_height(
+        &self,
+        config: &MaintenanceConfig,
+        current_height_hint: Option<u64>,
+    ) -> Result<MaintenanceReport> {
         let mut report = MaintenanceReport::default();
         if config.auto_compact {
             self.store.db().compact()?;
@@ -107,10 +115,12 @@ impl NodeBackend {
             report.phases.push(MaintenancePhase::Checkpoint);
         }
         if let Some(keep_recent_blocks) = config.prune_undo_keep_recent_blocks {
-            let current_height = self.store.current_height()?;
+            let current_height = current_height_hint.unwrap_or(self.store.current_height()?);
             let keep_from_height = current_height.saturating_sub(keep_recent_blocks).saturating_add(1);
-            report.pruned_undo_entries = self.store.prune_undo_before(keep_from_height)?;
-            report.phases.push(MaintenancePhase::PruneUndo);
+            if keep_from_height > 1 {
+                report.pruned_undo_entries = self.store.prune_undo_before(keep_from_height)?;
+                report.phases.push(MaintenancePhase::PruneUndo);
+            }
         }
         Ok(report)
     }
@@ -143,7 +153,7 @@ impl NodeBackend {
 
         let join = thread::spawn(move || {
             while !thread_stop.load(Ordering::Relaxed) {
-                let _ = store.db().flush();
+                let _ = store.db().background_flush_step();
                 thread::sleep(config.interval);
             }
         });

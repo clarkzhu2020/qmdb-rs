@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -5,7 +6,7 @@ use std::thread;
 
 use crate::batch::{BatchOp, WriteBatch};
 use crate::error::{QmdbError, Result};
-use crate::fs_util::{atomic_replace_dir, atomic_write, recover_atomic_dir};
+use crate::fs_util::{atomic_replace_dir, atomic_write, link_or_copy_file, recover_atomic_dir};
 use crate::index::Index;
 use crate::manifest::{EngineStats, Manifest};
 use crate::merkle;
@@ -47,7 +48,8 @@ pub struct SyncStats {
 #[derive(Debug, Clone)]
 struct MerkleCache {
     root: [u8; 32],
-    dirty: bool,
+    bucket_roots: Vec<[u8; 32]>,
+    buckets: Vec<BTreeMap<Vec<u8>, [u8; 32]>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -55,6 +57,20 @@ struct PendingSync {
     writes: usize,
     last_wal_position: Option<WalPosition>,
     stats: SyncStats,
+}
+
+#[derive(Debug, Clone, Default)]
+struct MemTable {
+    entries: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    estimated_bytes: usize,
+    write_count: usize,
+    last_wal_position: Option<WalPosition>,
+}
+
+struct FlushPlan {
+    ops: Vec<BatchOp>,
+    flushed_writes: usize,
+    last_wal_position: Option<WalPosition>,
 }
 
 #[derive(Debug, Clone)]
@@ -125,7 +141,8 @@ impl QmdbCursor {
 
 #[derive(Clone)]
 pub struct QmdbLazyCursor {
-    entries: Vec<(Vec<u8>, crate::index::ValuePtr)>,
+    entries: Vec<(Vec<u8>, Option<crate::index::ValuePtr>)>,
+    overlay_values: HashMap<Vec<u8>, Vec<u8>>,
     reader: ValueLogReader,
     position: usize,
 }
@@ -158,7 +175,13 @@ impl QmdbLazyCursor {
     }
 
     pub fn value(&self) -> Result<Option<Vec<u8>>> {
-        let Some((_, ptr)) = self.entries.get(self.position) else {
+        let Some((key, ptr)) = self.entries.get(self.position) else {
+            return Ok(None);
+        };
+        if let Some(value) = self.overlay_values.get(key) {
+            return Ok(Some(value.clone()));
+        }
+        let Some(ptr) = ptr else {
             return Ok(None);
         };
         Ok(Some(self.reader.read_value(*ptr)?))
@@ -174,6 +197,8 @@ pub struct Qmdb {
     wal: Mutex<Wal>,
     manifest: Mutex<Manifest>,
     merkle_cache: Mutex<MerkleCache>,
+    memtable: Mutex<MemTable>,
+    immutable_memtables: Mutex<Vec<MemTable>>,
     pending_sync: Mutex<PendingSync>,
 }
 
@@ -210,19 +235,36 @@ impl Qmdb {
             })?;
 
         let mut vlog = ValueLog::open(vlog_path)?;
-        let mut index = vlog.rebuild_index()?;
+        let index = vlog.rebuild_index()?;
         let mut wal = Wal::open(wal_path, wal_meta_path)?;
         let mut manifest = Manifest::open(manifest_path)?;
 
+        let mut memtable = MemTable::default();
+        let mut recovered_updates = Vec::new();
         for record in wal.unapplied_records()? {
-            apply_record(&mut vlog, &mut index, record)?;
+            apply_record_to_memtable(&mut memtable, record.clone());
+            recovered_updates.push(record);
         }
-
-        let current_offset = wal.current_position()?;
-        wal.mark_applied(current_offset)?;
-        manifest.sync_recovered_state(index.len())?;
-        manifest.sync_value_log_segments(vlog.active_segment_id(), vlog.archived_segment_ids())?;
-        manifest.sync_wal_segments(wal.active_segment_id(), wal.archived_segment_ids())?;
+        manifest.set_recovered_state(index.len());
+        manifest.set_value_log_segments(vlog.active_segment_id(), vlog.archived_segment_ids());
+        manifest.set_wal_segments(wal.active_segment_id(), wal.archived_segment_ids());
+        manifest.persist_now()?;
+        let mut merkle_cache = load_merkle_cache(&index, &mut vlog)?;
+        if !recovered_updates.is_empty() {
+            let mut merkle_updates = Vec::new();
+            for record in recovered_updates {
+                match record {
+                    LogRecord::Put(key, value) => {
+                        merkle_updates.push((key.clone(), Some(merkle::leaf_hash(&key, &value))));
+                    }
+                    LogRecord::Delete(key) => {
+                        merkle_updates.push((key, None));
+                    }
+                }
+            }
+            apply_merkle_cache_updates_in_place(&mut merkle_cache, merkle_updates);
+            memtable.last_wal_position = Some(wal.current_position()?);
+        }
 
         Ok(Self {
             options,
@@ -232,10 +274,9 @@ impl Qmdb {
             vlog: Mutex::new(vlog),
             wal: Mutex::new(wal),
             manifest: Mutex::new(manifest),
-            merkle_cache: Mutex::new(MerkleCache {
-                root: merkle::empty_root(),
-                dirty: true,
-            }),
+            merkle_cache: Mutex::new(merkle_cache),
+            memtable: Mutex::new(memtable),
+            immutable_memtables: Mutex::new(Vec::new()),
             pending_sync: Mutex::new(PendingSync::default()),
         })
     }
@@ -245,38 +286,38 @@ impl Qmdb {
     }
 
     pub fn put_opt(&self, key: &[u8], value: &[u8], write_options: WriteOptions) -> Result<()> {
+        let should_flush;
         {
-            let mut index = self.index.lock().unwrap();
-            let mut vlog = self.vlog.lock().unwrap();
             let mut wal = self.wal.lock().unwrap();
+            let mut memtable = self.memtable.lock().unwrap();
             let sync_wal = write_options.sync_wal.unwrap_or(self.options.wal_sync);
             let sync_value_log = write_options
                 .sync_value_log
                 .unwrap_or(self.options.value_log_sync);
             let sync_batch_size =
                 write_options.sync_batch_size.unwrap_or(self.options.sync_batch_size).max(1);
-            let deferred_sync =
-                sync_wal && sync_value_log && sync_batch_size > 1;
-
             wal.maybe_rotate(self.options.wal_segment_size_bytes)?;
-            vlog.maybe_rotate(self.options.value_log_segment_size_bytes)?;
-            let wal_offset = wal.append_put_with_sync(key, value, sync_wal && !deferred_sync)?;
-            let ptr =
-                vlog.append_put_with_sync(key, value, sync_value_log && !deferred_sync)?;
-            index.insert(key.to_vec(), ptr);
-            mark_merkle_dirty(&self.merkle_cache);
-
-            finish_write_commit(
-                &self.pending_sync,
-                &mut wal,
-                &mut vlog,
-                wal_offset,
-                deferred_sync,
-                sync_batch_size,
-            )?;
-            self.manifest.lock().unwrap().record_write(index.len())?;
-            sync_manifest_segments(&self.manifest, &vlog)?;
-            sync_manifest_wal_segments(&self.manifest, &wal)?;
+            let wal_offset = wal.append_put_with_sync(key, value, sync_wal)?;
+            apply_record_to_memtable(&mut memtable, LogRecord::Put(key.to_vec(), value.to_vec()));
+            memtable.last_wal_position = Some(wal_offset);
+            update_merkle_cache_put(&self.merkle_cache, key, value);
+            let visible_len = visible_entry_count(&self.index.lock().unwrap(), &memtable);
+            let mut manifest = self.manifest.lock().unwrap();
+            manifest.set_write_stats(visible_len);
+            manifest.set_wal_segments(wal.active_segment_id(), wal.archived_segment_ids());
+            manifest.persist_now()?;
+            let mut pending = self.pending_sync.lock().unwrap();
+            pending.writes = pending.writes.saturating_add(1);
+            pending.last_wal_position = Some(wal_offset);
+            should_flush = should_flush_memtable(&self.options, &memtable)
+                || should_flush_sync_batch(sync_wal, sync_value_log, sync_batch_size, pending.writes);
+        }
+        if should_flush {
+            if self.options.memtable_pipeline {
+                self.rotate_memtable_if_needed()?;
+            } else {
+                self.flush()?;
+            }
         }
         self.maybe_auto_compact()?;
         Ok(())
@@ -286,10 +327,48 @@ impl Qmdb {
         self.get_opt(key, &ReadOptions::default())
     }
 
+    pub fn multi_get(&self, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
+        let memtable = self.memtable.lock().unwrap();
+        let immutable = self.immutable_memtables.lock().unwrap();
+        let index = self.index.lock().unwrap();
+        let mut vlog = self.vlog.lock().unwrap();
+        let mut values = Vec::with_capacity(keys.len());
+        for key in keys {
+            match memtable.entries.get(key.as_slice()) {
+                Some(Some(value)) => values.push(Some(value.clone())),
+                Some(None) => values.push(None),
+                None => {
+                    if let Some(value) = find_in_immutable_memtables(&immutable, key) {
+                        values.push(value);
+                    } else {
+                        match index.get(key) {
+                            Some(ptr) => values.push(Some(vlog.read_value(ptr)?)),
+                            None => values.push(None),
+                        }
+                    }
+                }
+            }
+        }
+        Ok(values)
+    }
+
     pub fn get_opt(&self, key: &[u8], read_options: &ReadOptions) -> Result<Vec<u8>> {
         if !read_options.contains(key) {
             return Err(QmdbError::NotFound);
         }
+        let memtable = self.memtable.lock().unwrap();
+        if let Some(value) = memtable.entries.get(key) {
+            return match value {
+                Some(value) => Ok(value.clone()),
+                None => Err(QmdbError::NotFound),
+            };
+        }
+        drop(memtable);
+        let immutable = self.immutable_memtables.lock().unwrap();
+        if let Some(value) = find_in_immutable_memtables(&immutable, key) {
+            return value.ok_or(QmdbError::NotFound);
+        }
+        drop(immutable);
         let index = self.index.lock().unwrap();
         let ptr = index.get(key).ok_or(QmdbError::NotFound)?;
         drop(index);
@@ -302,37 +381,38 @@ impl Qmdb {
     }
 
     pub fn delete_opt(&self, key: &[u8], write_options: WriteOptions) -> Result<()> {
+        let should_flush;
         {
-            let mut index = self.index.lock().unwrap();
-            let mut vlog = self.vlog.lock().unwrap();
             let mut wal = self.wal.lock().unwrap();
+            let mut memtable = self.memtable.lock().unwrap();
             let sync_wal = write_options.sync_wal.unwrap_or(self.options.wal_sync);
             let sync_value_log = write_options
                 .sync_value_log
                 .unwrap_or(self.options.value_log_sync);
             let sync_batch_size =
                 write_options.sync_batch_size.unwrap_or(self.options.sync_batch_size).max(1);
-            let deferred_sync =
-                sync_wal && sync_value_log && sync_batch_size > 1;
-
             wal.maybe_rotate(self.options.wal_segment_size_bytes)?;
-            vlog.maybe_rotate(self.options.value_log_segment_size_bytes)?;
-            let wal_offset = wal.append_delete_with_sync(key, sync_wal && !deferred_sync)?;
-            vlog.append_delete_with_sync(key, sync_value_log && !deferred_sync)?;
-            index.delete(key);
-            mark_merkle_dirty(&self.merkle_cache);
-
-            finish_write_commit(
-                &self.pending_sync,
-                &mut wal,
-                &mut vlog,
-                wal_offset,
-                deferred_sync,
-                sync_batch_size,
-            )?;
-            self.manifest.lock().unwrap().record_write(index.len())?;
-            sync_manifest_segments(&self.manifest, &vlog)?;
-            sync_manifest_wal_segments(&self.manifest, &wal)?;
+            let wal_offset = wal.append_delete_with_sync(key, sync_wal)?;
+            apply_record_to_memtable(&mut memtable, LogRecord::Delete(key.to_vec()));
+            memtable.last_wal_position = Some(wal_offset);
+            update_merkle_cache_delete(&self.merkle_cache, key);
+            let visible_len = visible_entry_count(&self.index.lock().unwrap(), &memtable);
+            let mut manifest = self.manifest.lock().unwrap();
+            manifest.set_write_stats(visible_len);
+            manifest.set_wal_segments(wal.active_segment_id(), wal.archived_segment_ids());
+            manifest.persist_now()?;
+            let mut pending = self.pending_sync.lock().unwrap();
+            pending.writes = pending.writes.saturating_add(1);
+            pending.last_wal_position = Some(wal_offset);
+            should_flush = should_flush_memtable(&self.options, &memtable)
+                || should_flush_sync_batch(sync_wal, sync_value_log, sync_batch_size, pending.writes);
+        }
+        if should_flush {
+            if self.options.memtable_pipeline {
+                self.rotate_memtable_if_needed()?;
+            } else {
+                self.flush()?;
+            }
         }
         self.maybe_auto_compact()?;
         Ok(())
@@ -343,55 +423,58 @@ impl Qmdb {
     }
 
     pub fn write_opt(&self, batch: WriteBatch, write_options: WriteOptions) -> Result<()> {
+        let ops = batch.into_ops();
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let should_flush;
         {
-            let mut index = self.index.lock().unwrap();
-            let mut vlog = self.vlog.lock().unwrap();
             let mut wal = self.wal.lock().unwrap();
-            let mut last_offset = wal.current_position()?;
+            let mut memtable = self.memtable.lock().unwrap();
             let sync_wal = write_options.sync_wal.unwrap_or(self.options.wal_sync);
             let sync_value_log = write_options
                 .sync_value_log
                 .unwrap_or(self.options.value_log_sync);
             let sync_batch_size =
                 write_options.sync_batch_size.unwrap_or(self.options.sync_batch_size).max(1);
-            let deferred_sync =
-                sync_wal && sync_value_log && sync_batch_size > 1;
+            wal.maybe_rotate(self.options.wal_segment_size_bytes)?;
+            let last_offset = wal.append_batch_with_sync(&ops, sync_wal)?;
+            let mut merkle_updates = Vec::with_capacity(ops.len());
 
-            for op in batch.into_ops() {
-                wal.maybe_rotate(self.options.wal_segment_size_bytes)?;
-                vlog.maybe_rotate(self.options.value_log_segment_size_bytes)?;
+            for op in &ops {
                 match op {
                     BatchOp::Put(key, value) => {
-                        last_offset =
-                            wal.append_put_with_sync(&key, &value, sync_wal && !deferred_sync)?;
-                        let ptr = vlog.append_put_with_sync(
-                            &key,
-                            &value,
-                            sync_value_log && !deferred_sync,
-                        )?;
-                        index.insert(key, ptr);
+                        apply_record_to_memtable(
+                            &mut memtable,
+                            LogRecord::Put(key.clone(), value.clone()),
+                        );
+                        merkle_updates.push((key.clone(), Some(merkle::leaf_hash(key, value))));
                     }
                     BatchOp::Delete(key) => {
-                        last_offset =
-                            wal.append_delete_with_sync(&key, sync_wal && !deferred_sync)?;
-                        vlog.append_delete_with_sync(&key, sync_value_log && !deferred_sync)?;
-                        index.delete(&key);
+                        apply_record_to_memtable(&mut memtable, LogRecord::Delete(key.clone()));
+                        merkle_updates.push((key.clone(), None));
                     }
                 }
             }
-            mark_merkle_dirty(&self.merkle_cache);
-
-            finish_write_commit(
-                &self.pending_sync,
-                &mut wal,
-                &mut vlog,
-                last_offset,
-                deferred_sync,
-                sync_batch_size,
-            )?;
-            self.manifest.lock().unwrap().record_write(index.len())?;
-            sync_manifest_segments(&self.manifest, &vlog)?;
-            sync_manifest_wal_segments(&self.manifest, &wal)?;
+            memtable.last_wal_position = Some(last_offset);
+            apply_merkle_cache_updates(&self.merkle_cache, merkle_updates);
+            let visible_len = visible_entry_count(&self.index.lock().unwrap(), &memtable);
+            let mut manifest = self.manifest.lock().unwrap();
+            manifest.set_write_stats(visible_len);
+            manifest.set_wal_segments(wal.active_segment_id(), wal.archived_segment_ids());
+            manifest.persist_now()?;
+            let mut pending = self.pending_sync.lock().unwrap();
+            pending.writes = pending.writes.saturating_add(ops.len());
+            pending.last_wal_position = Some(last_offset);
+            should_flush = should_flush_memtable(&self.options, &memtable)
+                || should_flush_sync_batch(sync_wal, sync_value_log, sync_batch_size, pending.writes);
+        }
+        if should_flush {
+            if self.options.memtable_pipeline {
+                self.rotate_memtable_if_needed()?;
+            } else {
+                self.flush()?;
+            }
         }
         self.maybe_auto_compact()?;
         Ok(())
@@ -407,78 +490,97 @@ impl Qmdb {
         write_options: WriteOptions,
     ) -> Result<()> {
         let prepared = prepare_batch_parallel(batch)?;
+        if prepared.is_empty() {
+            return Ok(());
+        }
 
+        let should_flush;
         {
-            let mut index = self.index.lock().unwrap();
-            let mut vlog = self.vlog.lock().unwrap();
             let mut wal = self.wal.lock().unwrap();
-            let mut last_offset = wal.current_position()?;
+            let mut memtable = self.memtable.lock().unwrap();
             let sync_wal = write_options.sync_wal.unwrap_or(self.options.wal_sync);
             let sync_value_log = write_options
                 .sync_value_log
                 .unwrap_or(self.options.value_log_sync);
             let sync_batch_size =
                 write_options.sync_batch_size.unwrap_or(self.options.sync_batch_size).max(1);
-            let deferred_sync =
-                sync_wal && sync_value_log && sync_batch_size > 1;
+            wal.maybe_rotate(self.options.wal_segment_size_bytes)?;
+            let last_offset = wal.append_batch_with_sync(&prepared, sync_wal)?;
+            let mut merkle_updates = Vec::with_capacity(prepared.len());
 
-            for op in prepared {
-                wal.maybe_rotate(self.options.wal_segment_size_bytes)?;
-                vlog.maybe_rotate(self.options.value_log_segment_size_bytes)?;
+            for op in &prepared {
                 match op {
                     BatchOp::Put(key, value) => {
-                        last_offset =
-                            wal.append_put_with_sync(&key, &value, sync_wal && !deferred_sync)?;
-                        let ptr = vlog.append_put_with_sync(
-                            &key,
-                            &value,
-                            sync_value_log && !deferred_sync,
-                        )?;
-                        index.insert(key, ptr);
+                        apply_record_to_memtable(
+                            &mut memtable,
+                            LogRecord::Put(key.clone(), value.clone()),
+                        );
+                        merkle_updates.push((key.clone(), Some(merkle::leaf_hash(key, value))));
                     }
                     BatchOp::Delete(key) => {
-                        last_offset =
-                            wal.append_delete_with_sync(&key, sync_wal && !deferred_sync)?;
-                        vlog.append_delete_with_sync(&key, sync_value_log && !deferred_sync)?;
-                        index.delete(&key);
+                        apply_record_to_memtable(&mut memtable, LogRecord::Delete(key.clone()));
+                        merkle_updates.push((key.clone(), None));
                     }
                 }
             }
-            mark_merkle_dirty(&self.merkle_cache);
-
-            finish_write_commit(
-                &self.pending_sync,
-                &mut wal,
-                &mut vlog,
-                last_offset,
-                deferred_sync,
-                sync_batch_size,
-            )?;
-            self.manifest.lock().unwrap().record_write(index.len())?;
-            sync_manifest_segments(&self.manifest, &vlog)?;
-            sync_manifest_wal_segments(&self.manifest, &wal)?;
+            memtable.last_wal_position = Some(last_offset);
+            apply_merkle_cache_updates(&self.merkle_cache, merkle_updates);
+            let visible_len = visible_entry_count(&self.index.lock().unwrap(), &memtable);
+            let mut manifest = self.manifest.lock().unwrap();
+            manifest.set_write_stats(visible_len);
+            manifest.set_wal_segments(wal.active_segment_id(), wal.archived_segment_ids());
+            manifest.persist_now()?;
+            let mut pending = self.pending_sync.lock().unwrap();
+            pending.writes = pending.writes.saturating_add(prepared.len());
+            pending.last_wal_position = Some(last_offset);
+            should_flush = should_flush_memtable(&self.options, &memtable)
+                || should_flush_sync_batch(sync_wal, sync_value_log, sync_batch_size, pending.writes);
+        }
+        if should_flush {
+            if self.options.memtable_pipeline {
+                self.rotate_memtable_if_needed()?;
+            } else {
+                self.flush()?;
+            }
         }
         self.maybe_auto_compact()?;
         Ok(())
     }
 
     pub fn merkle_root(&self) -> Result<[u8; 32]> {
-        {
-            let cache = self.merkle_cache.lock().unwrap();
-            if !cache.dirty {
-                return Ok(cache.root);
+        let root = self.merkle_cache.lock().unwrap().root;
+        self.manifest.lock().unwrap().set_merkle_root(root)?;
+        Ok(root)
+    }
+
+    pub fn preview_merkle_root(
+        &self,
+        updates: &[(Vec<u8>, Option<Vec<u8>>)],
+    ) -> Result<[u8; 32]> {
+        let cache = self.merkle_cache.lock().unwrap();
+        let mut bucket_roots = cache.bucket_roots.clone();
+        let mut bucket_copies: HashMap<usize, BTreeMap<Vec<u8>, [u8; 32]>> = HashMap::new();
+
+        for (key, value) in updates {
+            let bucket = bucket_index(key);
+            let bucket_map = bucket_copies
+                .entry(bucket)
+                .or_insert_with(|| cache.buckets[bucket].clone());
+            match value {
+                Some(value) => {
+                    bucket_map.insert(key.clone(), merkle::leaf_hash(key, value));
+                }
+                None => {
+                    bucket_map.remove(key);
+                }
             }
         }
 
-        let index = self.index.lock().unwrap();
-        let mut vlog = self.vlog.lock().unwrap();
-        let entries = collect_entries_locked(&index, &mut vlog)?;
-        let root = build_merkle_from_entries(&entries);
-        let mut cache = self.merkle_cache.lock().unwrap();
-        cache.root = root;
-        cache.dirty = false;
-        self.manifest.lock().unwrap().set_merkle_root(root)?;
-        Ok(root)
+        for (bucket, bucket_map) in bucket_copies {
+            bucket_roots[bucket] = build_bucket_root(&bucket_map);
+        }
+
+        Ok(build_global_root(&bucket_roots))
     }
 
     pub fn scan(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -486,9 +588,12 @@ impl Qmdb {
     }
 
     pub fn scan_opt(&self, read_options: &ReadOptions) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let memtable = self.memtable.lock().unwrap();
+        let immutable = self.immutable_memtables.lock().unwrap();
         let index = self.index.lock().unwrap();
         let mut vlog = self.vlog.lock().unwrap();
-        let entries = collect_entries_locked(&index, &mut vlog)?;
+        let entries =
+            collect_entries_with_memtables_locked(&index, &memtable, &immutable, &mut vlog)?;
         Ok(entries
             .into_iter()
             .filter(|(key, _)| read_options.contains(key))
@@ -501,6 +606,34 @@ impl Qmdb {
             .into_iter()
             .filter(|(key, _)| key.starts_with(prefix))
             .collect())
+    }
+
+    pub fn prefix_keys(&self, prefix: &[u8]) -> Result<Vec<Vec<u8>>> {
+        let memtable = self.memtable.lock().unwrap();
+        let immutable = self.immutable_memtables.lock().unwrap();
+        let index = self.index.lock().unwrap();
+        let mut keys: HashSet<Vec<u8>> = index
+            .entries()
+            .into_iter()
+            .map(|(key, _)| key)
+            .filter(|key| key.starts_with(prefix))
+            .collect();
+        apply_memtable_keys_overlay(&mut keys, &immutable, prefix);
+        for (key, value) in &memtable.entries {
+            if key.starts_with(prefix) {
+                match value {
+                    Some(_) => {
+                        keys.insert(key.clone());
+                    }
+                    None => {
+                        keys.remove(key);
+                    }
+                }
+            }
+        }
+        let mut keys: Vec<Vec<u8>> = keys.into_iter().collect();
+        keys.sort();
+        Ok(keys)
     }
 
     pub fn range_scan(&self, start: &[u8], end: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -569,12 +702,45 @@ impl Qmdb {
 
     pub fn lazy_cursor_opt(&self, read_options: &ReadOptions) -> Result<QmdbLazyCursor> {
         let index = self.index.lock().unwrap();
+        let memtable = self.memtable.lock().unwrap();
+        let immutable = self.immutable_memtables.lock().unwrap();
         let vlog = self.vlog.lock().unwrap();
-        let mut entries = index.entries();
+        let mut overlay_values = HashMap::new();
+        let mut entries: Vec<(Vec<u8>, Option<crate::index::ValuePtr>)> = index
+            .entries()
+            .into_iter()
+            .filter(|(key, _)| !memtable.entries.contains_key(key) && !exists_in_immutable_memtables(&immutable, key))
+            .map(|(key, ptr)| (key, Some(ptr)))
+            .collect();
+        for table in immutable.iter() {
+            for (key, value) in &table.entries {
+                match value {
+                    Some(value) => {
+                        overlay_values.insert(key.clone(), value.clone());
+                    }
+                    None => {
+                        overlay_values.remove(key);
+                    }
+                }
+            }
+        }
+        for (key, value) in &memtable.entries {
+            if let Some(value) = value {
+                overlay_values.insert(key.clone(), value.clone());
+                entries.push((key.clone(), None));
+            } else {
+                overlay_values.remove(key);
+            }
+        }
+        for key in overlay_values.keys() {
+            entries.push((key.clone(), None));
+        }
         entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+        entries.dedup_by(|left, right| left.0 == right.0);
         entries.retain(|(key, _)| read_options.contains(key));
         Ok(QmdbLazyCursor {
             entries,
+            overlay_values,
             reader: vlog.reader(),
             position: 0,
         })
@@ -613,11 +779,10 @@ impl Qmdb {
         }
         std::fs::create_dir_all(&staging)?;
 
+        let merkle_root = self.merkle_root()?;
         let index = self.index.lock().unwrap();
         let mut vlog = self.vlog.lock().unwrap();
-        let entries = collect_entries_locked(&index, &mut vlog)?;
         let entry_count = index.len();
-        let merkle_root = build_merkle_from_entries(&entries);
         let mut wal = self.wal.lock().unwrap();
         vlog.sync()?;
         wal.sync()?;
@@ -630,23 +795,23 @@ impl Qmdb {
         let snapshot_wal_applied = staging.join("wal.applied");
         let snapshot_meta = staging.join("snapshot.meta");
 
-        std::fs::copy(vlog.path(), &snapshot_value_log)?;
-        std::fs::copy(vlog.active_meta_path(), staging.join("value.log.active"))?;
+        link_or_copy_file(vlog.path(), &snapshot_value_log)?;
+        link_or_copy_file(vlog.active_meta_path(), &staging.join("value.log.active"))?;
         for segment_path in vlog.segment_paths() {
             let file_name = segment_path
                 .file_name()
                 .ok_or(QmdbError::Corruption("invalid value log segment path"))?;
-            std::fs::copy(&segment_path, staging.join(file_name))?;
+            link_or_copy_file(&segment_path, &staging.join(file_name))?;
         }
-        std::fs::copy(wal.log_path(), &snapshot_wal_log)?;
-        std::fs::copy(wal.active_meta_path(), staging.join("wal.log.active"))?;
+        link_or_copy_file(wal.log_path(), &snapshot_wal_log)?;
+        link_or_copy_file(wal.active_meta_path(), &staging.join("wal.log.active"))?;
         for segment_path in wal.segment_paths() {
             let file_name = segment_path
                 .file_name()
                 .ok_or(QmdbError::Corruption("invalid wal segment path"))?;
-            std::fs::copy(&segment_path, staging.join(file_name))?;
+            link_or_copy_file(&segment_path, &staging.join(file_name))?;
         }
-        std::fs::copy(wal.applied_meta_path(), &snapshot_wal_applied)?;
+        link_or_copy_file(wal.applied_meta_path(), &snapshot_wal_applied)?;
         let snapshot_meta_content = format!(
             "entries={entry_count}\nmerkle_root={}\nvalue_log_size={value_log_size}\nwal_size={wal_size}\n",
             merkle::to_hex(merkle_root)
@@ -656,7 +821,6 @@ impl Qmdb {
 
         let mut cache = self.merkle_cache.lock().unwrap();
         cache.root = merkle_root;
-        cache.dirty = false;
         self.manifest
             .lock()
             .unwrap()
@@ -675,19 +839,18 @@ impl Qmdb {
 
     pub fn compact(&self) -> Result<()> {
         self.flush()?;
+        let merkle_root = self.merkle_root()?;
         let mut index = self.index.lock().unwrap();
         let mut vlog = self.vlog.lock().unwrap();
         let mut wal = self.wal.lock().unwrap();
 
         let entries = collect_entries_locked(&index, &mut vlog)?;
-        let merkle_root = build_merkle_from_entries(&entries);
         let rebuilt_index = vlog.rewrite_from_entries(&entries)?;
         *index = rebuilt_index;
         wal.reset()?;
 
         let mut cache = self.merkle_cache.lock().unwrap();
         cache.root = merkle_root;
-        cache.dirty = false;
         self.manifest
             .lock()
             .unwrap()
@@ -702,15 +865,85 @@ impl Qmdb {
     }
 
     pub fn flush(&self) -> Result<()> {
+        self.flush_internal(true).map(|_| ())
+    }
+
+    pub fn background_flush_step(&self) -> Result<bool> {
+        self.flush_internal(true)
+    }
+
+    pub fn flush_immutable(&self) -> Result<bool> {
+        self.flush_internal(false)
+    }
+
+    fn flush_internal(&self, include_active: bool) -> Result<bool> {
+        let mut memtable = self.memtable.lock().unwrap();
+        let mut immutable = self.immutable_memtables.lock().unwrap();
+        if (!include_active || memtable.entries.is_empty()) && immutable.is_empty() {
+            return Ok(false);
+        }
+        if include_active && !memtable.entries.is_empty() {
+            immutable.push(std::mem::take(&mut *memtable));
+        }
+        let mut index = self.index.lock().unwrap();
         let mut vlog = self.vlog.lock().unwrap();
         let mut wal = self.wal.lock().unwrap();
-        flush_pending_sync(&self.pending_sync, &mut wal, &mut vlog)
+        let tables = std::mem::take(&mut *immutable);
+        let flush_plan = merge_memtables_for_flush(tables);
+        if !flush_plan.ops.is_empty() {
+            vlog.maybe_rotate(self.options.value_log_segment_size_bytes)?;
+            let pointers = vlog.append_batch_with_sync(&flush_plan.ops, self.options.value_log_sync)?;
+            for (op, ptr) in flush_plan.ops.iter().zip(pointers) {
+                match (op, ptr) {
+                    (BatchOp::Put(key, _), Some(ptr)) => {
+                        index.insert(key.clone(), ptr);
+                    }
+                    (BatchOp::Delete(key), None) => {
+                        index.delete(key);
+                    }
+                    _ => return Err(QmdbError::Corruption("memtable flush pointer mismatch")),
+                }
+            }
+        }
+        if let Some(last_position) = flush_plan.last_wal_position {
+            wal.mark_applied(last_position)?;
+        }
+        let started = std::time::Instant::now();
+        wal.sync()?;
+        let elapsed = started.elapsed();
+        let visible_len = visible_entry_count_with_queues(&index, &memtable, &immutable);
+        let mut manifest = self.manifest.lock().unwrap();
+        manifest.set_recovered_state(visible_len);
+        manifest.set_value_log_segments(vlog.active_segment_id(), vlog.archived_segment_ids());
+        manifest.set_wal_segments(wal.active_segment_id(), wal.archived_segment_ids());
+        manifest.persist_now()?;
+        let mut pending = self.pending_sync.lock().unwrap();
+        pending.stats.flush_count = pending.stats.flush_count.saturating_add(1);
+        pending.stats.flushed_writes = pending
+            .stats
+            .flushed_writes
+            .saturating_add(flush_plan.flushed_writes as u64);
+        pending.stats.total_flush_time += elapsed;
+        pending.stats.last_flush_time = elapsed;
+        pending.writes = pending.writes.saturating_sub(flush_plan.flushed_writes);
+        pending.last_wal_position = memtable.last_wal_position;
+        Ok(true)
     }
 
     fn maybe_auto_compact(&self) -> Result<()> {
         let Some(threshold) = self.options.auto_compact_threshold_bytes else {
             return Ok(());
         };
+
+        let memtable_bytes = self.memtable.lock().unwrap().estimated_bytes as u64;
+        let current_vlog_size = {
+            let mut vlog = self.vlog.lock().unwrap();
+            vlog.size()?
+        };
+
+        if memtable_bytes > 0 && current_vlog_size.saturating_add(memtable_bytes) >= threshold {
+            self.flush()?;
+        }
 
         let should_compact = {
             let mut vlog = self.vlog.lock().unwrap();
@@ -720,6 +953,17 @@ impl Qmdb {
         if should_compact {
             self.compact()?;
         }
+        Ok(())
+    }
+
+    fn rotate_memtable_if_needed(&self) -> Result<()> {
+        let mut memtable = self.memtable.lock().unwrap();
+        if memtable.entries.is_empty() || !should_flush_memtable(&self.options, &memtable) {
+            return Ok(());
+        }
+        let rotated = std::mem::take(&mut *memtable);
+        drop(memtable);
+        self.immutable_memtables.lock().unwrap().push(rotated);
         Ok(())
     }
 }
@@ -737,21 +981,6 @@ fn checkpoint_staging_path(path: &Path) -> PathBuf {
         .and_then(|name| name.to_str())
         .unwrap_or("checkpoint");
     path.with_file_name(format!("{file_name}.staging"))
-}
-
-fn apply_record(vlog: &mut ValueLog, index: &mut Index, record: LogRecord) -> Result<()> {
-    match record {
-        LogRecord::Put(key, value) => {
-            let ptr = vlog.append_put(&key, &value)?;
-            index.insert(key, ptr);
-        }
-        LogRecord::Delete(key) => {
-            vlog.append_delete(&key)?;
-            index.delete(&key);
-        }
-    }
-
-    Ok(())
 }
 
 fn prepare_batch_parallel(batch: WriteBatch) -> Result<Vec<BatchOp>> {
@@ -816,9 +1045,48 @@ fn validate_record_size(key: &[u8], value: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn mark_merkle_dirty(cache: &Mutex<MerkleCache>) {
+fn update_merkle_cache_put(cache: &Mutex<MerkleCache>, key: &[u8], value: &[u8]) {
+    apply_merkle_cache_updates(
+        cache,
+        std::iter::once((key.to_vec(), Some(merkle::leaf_hash(key, value)))),
+    );
+}
+
+fn update_merkle_cache_delete(cache: &Mutex<MerkleCache>, key: &[u8]) {
+    apply_merkle_cache_updates(cache, std::iter::once((key.to_vec(), None)));
+}
+
+fn apply_merkle_cache_updates(
+    cache: &Mutex<MerkleCache>,
+    updates: impl IntoIterator<Item = (Vec<u8>, Option<[u8; 32]>)>,
+) {
     let mut cache = cache.lock().unwrap();
-    cache.dirty = true;
+    apply_merkle_cache_updates_in_place(&mut cache, updates);
+}
+
+fn apply_merkle_cache_updates_in_place(
+    cache: &mut MerkleCache,
+    updates: impl IntoIterator<Item = (Vec<u8>, Option<[u8; 32]>)>,
+) {
+    let mut affected_buckets = HashSet::new();
+
+    for (key, hash) in updates {
+        let bucket = bucket_index(&key);
+        affected_buckets.insert(bucket);
+        match hash {
+            Some(hash) => {
+                cache.buckets[bucket].insert(key, hash);
+            }
+            None => {
+                cache.buckets[bucket].remove(&key);
+            }
+        }
+    }
+
+    for bucket in affected_buckets {
+        cache.bucket_roots[bucket] = build_bucket_root(&cache.buckets[bucket]);
+    }
+    cache.root = build_global_root(&cache.bucket_roots);
 }
 
 fn collect_entries_locked(index: &Index, vlog: &mut ValueLog) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -832,12 +1100,217 @@ fn collect_entries_locked(index: &Index, vlog: &mut ValueLog) -> Result<Vec<(Vec
     Ok(materialized)
 }
 
-fn build_merkle_from_entries(entries: &[(Vec<u8>, Vec<u8>)]) -> [u8; 32] {
-    let leaves = entries
-        .iter()
-        .map(|(key, value)| merkle::leaf_hash(key, value))
+fn collect_entries_with_memtables_locked(
+    index: &Index,
+    memtable: &MemTable,
+    immutable: &[MemTable],
+    vlog: &mut ValueLog,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let mut entries = collect_entries_locked(index, vlog)?;
+    let mut overlay = HashMap::new();
+    for table in immutable {
+        for (key, value) in &table.entries {
+            overlay.insert(key.clone(), value.clone());
+        }
+    }
+    for (key, value) in &memtable.entries {
+        overlay.insert(key.clone(), value.clone());
+    }
+    entries.retain(|(key, _)| !overlay.contains_key(key));
+    for (key, value) in overlay {
+        if let Some(value) = value {
+            entries.push((key, value));
+        }
+    }
+    entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+    Ok(entries)
+}
+
+fn apply_record_to_memtable(memtable: &mut MemTable, record: LogRecord) {
+    match record {
+        LogRecord::Put(key, value) => {
+            let previous = memtable.entries.insert(key.clone(), Some(value.clone()));
+            if let Some(previous) = previous {
+                memtable.estimated_bytes = memtable
+                    .estimated_bytes
+                    .saturating_sub(memtable_entry_bytes(&key, previous.as_deref()));
+            }
+            memtable.estimated_bytes = memtable
+                .estimated_bytes
+                .saturating_add(memtable_entry_bytes(&key, Some(&value)));
+        }
+        LogRecord::Delete(key) => {
+            let previous = memtable.entries.insert(key.clone(), None);
+            if let Some(previous) = previous {
+                memtable.estimated_bytes = memtable
+                    .estimated_bytes
+                    .saturating_sub(memtable_entry_bytes(&key, previous.as_deref()));
+            }
+            memtable.estimated_bytes = memtable
+                .estimated_bytes
+                .saturating_add(memtable_entry_bytes(&key, None));
+        }
+    }
+    memtable.write_count = memtable.write_count.saturating_add(1);
+}
+
+fn memtable_entry_bytes(key: &[u8], value: Option<&[u8]>) -> usize {
+    key.len() + value.map(|value| value.len()).unwrap_or(0) + 16
+}
+
+fn merge_memtables_for_flush(memtables: Vec<MemTable>) -> FlushPlan {
+    let mut merged = BTreeMap::<Vec<u8>, Option<Vec<u8>>>::new();
+    let mut last_wal_position = None;
+    let mut flushed_writes = 0usize;
+
+    for table in memtables {
+        last_wal_position = table.last_wal_position;
+        flushed_writes = flushed_writes.saturating_add(table.write_count);
+        for (key, value) in table.entries {
+            merged.insert(key, value);
+        }
+    }
+
+    let ops = merged
+        .into_iter()
+        .map(|(key, value)| match value {
+            Some(value) => BatchOp::Put(key, value),
+            None => BatchOp::Delete(key),
+        })
         .collect();
-    merkle::build_root(leaves)
+
+    FlushPlan {
+        ops,
+        flushed_writes,
+        last_wal_position,
+    }
+}
+
+fn visible_entry_count(index: &Index, memtable: &MemTable) -> usize {
+    let mut count = index.len();
+    for (key, value) in &memtable.entries {
+        match (index.get(key), value) {
+            (Some(_), None) => count = count.saturating_sub(1),
+            (None, Some(_)) => count = count.saturating_add(1),
+            _ => {}
+        }
+    }
+    count
+}
+
+fn visible_entry_count_with_queues(index: &Index, memtable: &MemTable, immutable: &[MemTable]) -> usize {
+    let mut count = index.len();
+    let mut overlay = HashMap::new();
+    for table in immutable {
+        for (key, value) in &table.entries {
+            overlay.insert(key.clone(), value.clone());
+        }
+    }
+    for (key, value) in &memtable.entries {
+        overlay.insert(key.clone(), value.clone());
+    }
+    for (key, value) in overlay {
+        match (index.get(&key), value) {
+            (Some(_), None) => count = count.saturating_sub(1),
+            (None, Some(_)) => count = count.saturating_add(1),
+            _ => {}
+        }
+    }
+    count
+}
+
+fn find_in_immutable_memtables(immutable: &[MemTable], key: &[u8]) -> Option<Option<Vec<u8>>> {
+    for table in immutable.iter().rev() {
+        if let Some(value) = table.entries.get(key) {
+            return Some(value.clone());
+        }
+    }
+    None
+}
+
+fn exists_in_immutable_memtables(immutable: &[MemTable], key: &[u8]) -> bool {
+    immutable.iter().rev().any(|table| table.entries.contains_key(key))
+}
+
+fn apply_memtable_keys_overlay(keys: &mut HashSet<Vec<u8>>, immutable: &[MemTable], prefix: &[u8]) {
+    for table in immutable {
+        for (key, value) in &table.entries {
+            if key.starts_with(prefix) {
+                match value {
+                    Some(_) => {
+                        keys.insert(key.clone());
+                    }
+                    None => {
+                        keys.remove(key);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn should_flush_memtable(options: &QmdbOptions, memtable: &MemTable) -> bool {
+    if memtable.estimated_bytes >= options.memtable_size_bytes {
+        return true;
+    }
+    if let Some(segment_size) = options.value_log_segment_size_bytes {
+        if memtable.estimated_bytes as u64 >= segment_size {
+            return true;
+        }
+    }
+    false
+}
+
+fn should_flush_sync_batch(
+    sync_wal: bool,
+    sync_value_log: bool,
+    sync_batch_size: usize,
+    pending_writes: usize,
+) -> bool {
+    sync_wal && sync_value_log && sync_batch_size > 1 && pending_writes >= sync_batch_size
+}
+
+fn build_merkle_from_leaves(
+    leaves: impl IntoIterator<Item = [u8; 32]>,
+) -> [u8; 32] {
+    merkle::build_root(leaves.into_iter().collect())
+}
+
+fn load_merkle_cache(index: &Index, vlog: &mut ValueLog) -> Result<MerkleCache> {
+    let mut entries = index.entries();
+    entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+
+    let mut buckets = vec![BTreeMap::new(); 256];
+    for (key, ptr) in entries {
+        let value = vlog.read_value(ptr)?;
+        let bucket = bucket_index(&key);
+        buckets[bucket].insert(key.clone(), merkle::leaf_hash(&key, &value));
+    }
+
+    let bucket_roots: Vec<[u8; 32]> = buckets.iter().map(build_bucket_root).collect();
+
+    Ok(MerkleCache {
+        root: build_global_root(&bucket_roots),
+        bucket_roots,
+        buckets,
+    })
+}
+
+fn bucket_index(key: &[u8]) -> usize {
+    let mut hash = 0x811c9dc5u32;
+    for byte in key {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    (hash as usize) & 0xff
+}
+
+fn build_bucket_root(bucket: &BTreeMap<Vec<u8>, [u8; 32]>) -> [u8; 32] {
+    build_merkle_from_leaves(bucket.values().copied())
+}
+
+fn build_global_root(bucket_roots: &[[u8; 32]]) -> [u8; 32] {
+    merkle::build_root(bucket_roots.to_vec())
 }
 
 fn sync_manifest_segments(manifest: &Mutex<Manifest>, vlog: &ValueLog) -> Result<()> {
@@ -852,54 +1325,6 @@ fn sync_manifest_wal_segments(manifest: &Mutex<Manifest>, wal: &Wal) -> Result<(
         .lock()
         .unwrap()
         .sync_wal_segments(wal.active_segment_id(), wal.archived_segment_ids())
-}
-
-fn finish_write_commit(
-    pending_sync: &Mutex<PendingSync>,
-    wal: &mut Wal,
-    vlog: &mut ValueLog,
-    wal_offset: WalPosition,
-    deferred_sync: bool,
-    sync_batch_size: usize,
-) -> Result<()> {
-    if !deferred_sync {
-        wal.mark_applied(wal_offset)?;
-        return Ok(());
-    }
-
-    let mut pending = pending_sync.lock().unwrap();
-    pending.writes = pending.writes.saturating_add(1);
-    pending.last_wal_position = Some(wal_offset);
-    let should_flush = pending.writes >= sync_batch_size;
-    drop(pending);
-    if should_flush {
-        flush_pending_sync(pending_sync, wal, vlog)?;
-    }
-    Ok(())
-}
-
-fn flush_pending_sync(
-    pending_sync: &Mutex<PendingSync>,
-    wal: &mut Wal,
-    vlog: &mut ValueLog,
-) -> Result<()> {
-    let mut pending = pending_sync.lock().unwrap();
-    let Some(last_position) = pending.last_wal_position else {
-        return Ok(());
-    };
-    let started = std::time::Instant::now();
-    let flushed_writes = pending.writes as u64;
-    vlog.sync()?;
-    wal.sync()?;
-    wal.mark_applied(last_position)?;
-    let elapsed = started.elapsed();
-    pending.stats.flush_count = pending.stats.flush_count.saturating_add(1);
-    pending.stats.flushed_writes = pending.stats.flushed_writes.saturating_add(flushed_writes);
-    pending.stats.total_flush_time += elapsed;
-    pending.stats.last_flush_time = elapsed;
-    pending.writes = 0;
-    pending.last_wal_position = None;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -937,6 +1362,28 @@ mod tests {
 
         db.delete(b"key1").unwrap();
         assert!(matches!(db.get(b"key1"), Err(QmdbError::NotFound)));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn multi_get_returns_values_in_input_order() {
+        let dir = test_dir("multi-get");
+        let db = Qmdb::open(&dir).unwrap();
+        db.put(b"k1", b"v1").unwrap();
+        db.put(b"k2", b"v2").unwrap();
+
+        let values = db
+            .multi_get(&[b"k2".to_vec(), b"missing".to_vec(), b"k1".to_vec()])
+            .unwrap();
+        assert_eq!(
+            values,
+            vec![
+                Some(b"v2".to_vec()),
+                None,
+                Some(b"v1".to_vec())
+            ]
+        );
 
         fs::remove_dir_all(dir).unwrap();
     }

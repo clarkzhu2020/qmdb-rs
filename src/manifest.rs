@@ -45,6 +45,10 @@ impl Manifest {
         self.persist()
     }
 
+    pub fn set_recovered_state(&mut self, entry_count: usize) {
+        self.stats.entry_count = entry_count;
+    }
+
     pub fn sync_value_log_segments(
         &mut self,
         active_segment: u64,
@@ -53,6 +57,11 @@ impl Manifest {
         self.stats.active_value_log_segment = active_segment;
         self.stats.archived_value_log_segments = archived_segments.to_vec();
         self.persist()
+    }
+
+    pub fn set_value_log_segments(&mut self, active_segment: u64, archived_segments: &[u64]) {
+        self.stats.active_value_log_segment = active_segment;
+        self.stats.archived_value_log_segments = archived_segments.to_vec();
     }
 
     pub fn sync_wal_segments(
@@ -65,10 +74,20 @@ impl Manifest {
         self.persist()
     }
 
+    pub fn set_wal_segments(&mut self, active_segment: u64, archived_segments: &[u64]) {
+        self.stats.active_wal_segment = active_segment;
+        self.stats.archived_wal_segments = archived_segments.to_vec();
+    }
+
     pub fn record_write(&mut self, entry_count: usize) -> Result<()> {
         self.stats.sequence = self.stats.sequence.saturating_add(1);
         self.stats.entry_count = entry_count;
         self.persist()
+    }
+
+    pub fn set_write_stats(&mut self, entry_count: usize) {
+        self.stats.sequence = self.stats.sequence.saturating_add(1);
+        self.stats.entry_count = entry_count;
     }
 
     pub fn record_snapshot(&mut self, entry_count: usize, merkle_root: [u8; 32]) -> Result<()> {
@@ -87,6 +106,10 @@ impl Manifest {
 
     pub fn set_merkle_root(&mut self, merkle_root: [u8; 32]) -> Result<()> {
         self.stats.last_merkle_root = merkle_root;
+        self.persist()
+    }
+
+    pub fn persist_now(&self) -> Result<()> {
         self.persist()
     }
 

@@ -279,7 +279,10 @@ impl BlockImportPipeline {
 
         let maintenance_started = Instant::now();
         let maintenance = if let Some(config) = &self.maintenance {
-            match self.backend.run_maintenance_cycle(config) {
+            match self
+                .backend
+                .run_maintenance_cycle_with_height(config, Some(applied.height))
+            {
                 Ok(report) => Some(report),
                 Err(err) => {
                     let rollback_started = Instant::now();

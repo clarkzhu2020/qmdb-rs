@@ -1,7 +1,8 @@
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use crate::batch::BatchOp;
 use crate::error::Result;
 use crate::fs_util::{atomic_write, recover_atomic_file};
 use crate::value_log::{read_record, write_delete, write_put, LogRecord};
@@ -81,6 +82,30 @@ impl Wal {
         Ok(WalPosition {
             segment_id: self.active_segment_id,
             offset: self.active_file.seek(SeekFrom::End(0))?,
+        })
+    }
+
+    pub fn append_batch_with_sync(
+        &mut self,
+        ops: &[BatchOp],
+        sync: bool,
+    ) -> Result<WalPosition> {
+        let mut buffer = Vec::new();
+        for op in ops {
+            match op {
+                BatchOp::Put(key, value) => write_put(&mut buffer, key, value)?,
+                BatchOp::Delete(key) => write_delete(&mut buffer, key)?,
+            }
+        }
+
+        let start = self.active_file.seek(SeekFrom::End(0))?;
+        self.active_file.write_all(&buffer)?;
+        if sync {
+            self.active_file.sync_data()?;
+        }
+        Ok(WalPosition {
+            segment_id: self.active_segment_id,
+            offset: start + buffer.len() as u64,
         })
     }
 
@@ -237,10 +262,12 @@ impl Wal {
 fn read_applied_position(path: &Path) -> Result<WalPosition> {
     recover_atomic_file(path)?;
     if !path.exists() {
-        return Ok(WalPosition {
+        let position = WalPosition {
             segment_id: 1,
             offset: 0,
-        });
+        };
+        atomic_write(path, b"1:0")?;
+        return Ok(position);
     }
 
     let mut content = String::new();

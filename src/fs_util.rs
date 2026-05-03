@@ -75,6 +75,23 @@ pub fn atomic_replace_dir(target: &Path, staging: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn link_or_copy_file(source: &Path, target: &Path) -> Result<()> {
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if target.exists() {
+        std::fs::remove_file(target)?;
+    }
+
+    match std::fs::hard_link(source, target) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            std::fs::copy(source, target)?;
+            Ok(())
+        }
+    }
+}
+
 fn replace_file(target: &Path, temp_path: &Path, backup_path: &Path) -> Result<()> {
     if backup_path.exists() {
         std::fs::remove_file(backup_path)?;

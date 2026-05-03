@@ -2,6 +2,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use crate::batch::BatchOp;
 use crate::error::{QmdbError, Result};
 use crate::fs_util::{atomic_write, recover_atomic_file};
 use crate::index::{Index, ValuePtr};
@@ -96,6 +97,42 @@ impl ValueLog {
             self.active_file.sync_data()?;
         }
         Ok(())
+    }
+
+    pub fn append_batch_with_sync(
+        &mut self,
+        ops: &[BatchOp],
+        sync: bool,
+    ) -> Result<Vec<Option<ValuePtr>>> {
+        let start_offset = self.active_file.seek(SeekFrom::End(0))?;
+        let mut buffer = Vec::new();
+        let mut pointers = Vec::with_capacity(ops.len());
+
+        for op in ops {
+            let record_offset = start_offset + buffer.len() as u64;
+            match op {
+                BatchOp::Put(key, value) => {
+                    let checksum = checksum_bytes(value);
+                    write_put(&mut buffer, key, value)?;
+                    pointers.push(Some(ValuePtr {
+                        segment_id: self.active_segment_id,
+                        offset: record_offset + HEADER_LEN as u64 + key.len() as u64,
+                        len: as_u32_len(value.len())?,
+                        checksum,
+                    }));
+                }
+                BatchOp::Delete(key) => {
+                    write_delete(&mut buffer, key)?;
+                    pointers.push(None);
+                }
+            }
+        }
+
+        self.active_file.write_all(&buffer)?;
+        if sync {
+            self.active_file.sync_data()?;
+        }
+        Ok(pointers)
     }
 
     pub fn read_value(&mut self, ptr: ValuePtr) -> Result<Vec<u8>> {
@@ -288,6 +325,7 @@ impl ValueLogReader {
     }
 }
 
+#[derive(Clone)]
 pub enum LogRecord {
     Put(Vec<u8>, Vec<u8>),
     Delete(Vec<u8>),
@@ -324,7 +362,7 @@ pub(crate) fn read_record(file: &mut File) -> Result<Option<LogRecord>> {
     }
 }
 
-pub(crate) fn write_put(file: &mut File, key: &[u8], value: &[u8]) -> Result<()> {
+pub(crate) fn write_put<W: Write>(file: &mut W, key: &[u8], value: &[u8]) -> Result<()> {
     let key_len = as_u32_len(key.len())?;
     let value_len = as_u32_len(value.len())?;
     let checksum = checksum_bytes(value);
@@ -337,7 +375,7 @@ pub(crate) fn write_put(file: &mut File, key: &[u8], value: &[u8]) -> Result<()>
     Ok(())
 }
 
-pub(crate) fn write_delete(file: &mut File, key: &[u8]) -> Result<()> {
+pub(crate) fn write_delete<W: Write>(file: &mut W, key: &[u8]) -> Result<()> {
     let key_len = as_u32_len(key.len())?;
     file.write_all(&[OP_DELETE])?;
     file.write_all(&key_len.to_le_bytes())?;

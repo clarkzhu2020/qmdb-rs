@@ -5,3 +5,7 @@ edition = "2021"
 
 [features]
 default = []
+rocksdb = ["dep:rocksdb"]
+
+[dependencies]
+rocksdb = { version = "0.24.0", optional = true }

@@ -41,9 +41,7 @@ fn main() -> Result<()> {
                 .sync_wal(true)
                 .sync_value_log(true)
                 .sync_batch_size(16),
-            flush_worker: Some(FlushConfig {
-                interval: Duration::from_millis(25),
-            }),
+            flush_worker: None,
             flush_policy: PipelineFlushPolicy::for_group_commit(16),
             backpressure_policy: PipelineBackpressurePolicy::adaptive_for_group_commit(32),
         },
