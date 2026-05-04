@@ -305,7 +305,9 @@ impl Qmdb {
             let mut manifest = self.manifest.lock().unwrap();
             manifest.set_write_stats(visible_len);
             manifest.set_wal_segments(wal.active_segment_id(), wal.archived_segment_ids());
-            manifest.persist_now()?;
+            if self.options.persist_manifest_on_write {
+                manifest.persist_now()?;
+            }
             let mut pending = self.pending_sync.lock().unwrap();
             pending.writes = pending.writes.saturating_add(1);
             pending.last_wal_position = Some(wal_offset);
@@ -400,7 +402,9 @@ impl Qmdb {
             let mut manifest = self.manifest.lock().unwrap();
             manifest.set_write_stats(visible_len);
             manifest.set_wal_segments(wal.active_segment_id(), wal.archived_segment_ids());
-            manifest.persist_now()?;
+            if self.options.persist_manifest_on_write {
+                manifest.persist_now()?;
+            }
             let mut pending = self.pending_sync.lock().unwrap();
             pending.writes = pending.writes.saturating_add(1);
             pending.last_wal_position = Some(wal_offset);
@@ -462,7 +466,9 @@ impl Qmdb {
             let mut manifest = self.manifest.lock().unwrap();
             manifest.set_write_stats(visible_len);
             manifest.set_wal_segments(wal.active_segment_id(), wal.archived_segment_ids());
-            manifest.persist_now()?;
+            if self.options.persist_manifest_on_write {
+                manifest.persist_now()?;
+            }
             let mut pending = self.pending_sync.lock().unwrap();
             pending.writes = pending.writes.saturating_add(ops.len());
             pending.last_wal_position = Some(last_offset);
@@ -529,7 +535,9 @@ impl Qmdb {
             let mut manifest = self.manifest.lock().unwrap();
             manifest.set_write_stats(visible_len);
             manifest.set_wal_segments(wal.active_segment_id(), wal.archived_segment_ids());
-            manifest.persist_now()?;
+            if self.options.persist_manifest_on_write {
+                manifest.persist_now()?;
+            }
             let mut pending = self.pending_sync.lock().unwrap();
             pending.writes = pending.writes.saturating_add(prepared.len());
             pending.last_wal_position = Some(last_offset);
